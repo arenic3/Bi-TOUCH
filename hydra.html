@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Bela Hydra MVP</title>
+  <script src="https://unpkg.com/hydra-synth"></script>
+  <style>
+    body {
+      margin: 0;
+      overflow: hidden;
+      background: black;
+      font-family: sans-serif;
+    }
+
+    #status {
+      position: fixed;
+      left: 2px;
+      top: 2px;
+      z-index: 10;
+      color: rgb(166, 181, 30);
+      background: rgba(0, 0, 0, 0.55);
+      padding: 8px 10px;
+      font-size: 13px;
+      line-height: 1.35;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="status">Connecting to Bela...</div>
+
+  <script>
+    const hydra = new Hydra({
+      detectAudio: false
+    });
+
+    const statusEl = document.getElementById("status");
+
+    let state = {
+      touch: 0,
+      x: 0.5,
+      y: 0.5,
+      delay: 0.25,
+      feedback: 0.25,
+      wet: 0
+    };
+    
+    const ws = new WebSocket("ws://bela.local:5555/hydra");
+
+    ws.onopen = () => {
+      console.log("connected to Bela");
+      statusEl.textContent = "Connected to Bela";
+    };
+
+    ws.onclose = () => {
+      console.log("disconnected from Bela");
+      statusEl.textContent = "Disconnected from Bela";
+    };
+
+    ws.onerror = (e) => {
+      console.log("WebSocket error", e);
+      statusEl.textContent = "WebSocket error";
+    };
+
+    ws.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        state = { ...state, ...data };
+
+        statusEl.innerHTML =
+          `touch: ${state.touch.toFixed(2)}<br>` +
+          `x: ${state.x.toFixed(2)}<br>` +
+          `y: ${state.y.toFixed(2)}<br>` +
+          `delay: ${state.delay.toFixed(2)}s<br>` +
+          `feedback: ${state.feedback.toFixed(2)}<br>` +
+          `wet: ${state.wet.toFixed(2)}`;
+      } catch (err) {
+        console.error("Bad message from Bela:", err, event.data);
+      }
+    };
+
+
+//delay hydra patch:
+const clamp = (v, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, v));
+
+//touch gate with hysteresis: prevents any half-on frames which were producing grey in the visuals
+let active = false;
+(function tickGate() {
+  if (!active && state.touch > 0.10) active = true;
+  else if (active && state.touch < 0.04) active = false;
+  requestAnimationFrame(tickGate);
+})();
+const gate = () => (active ? 1 : 0);
+
+//Delay pulses
+let pulseUntil = 0;
+let nextPulseAt = 0;
+const PULSE_WIDTH = 0.07; 
+(function pulseTick() {
+  const now = performance.now() / 1000;
+  if (!active) {
+    pulseUntil = 0;
+    nextPulseAt = now;
+  } else if (now >= nextPulseAt) {
+    pulseUntil = now + PULSE_WIDTH;
+    nextPulseAt = now + Math.max(0.05, state.delay);
+  }
+  requestAnimationFrame(pulseTick);
+})();
+const pulse = () => (performance.now() / 1000 < pulseUntil ? 1 : 0);
+
+//normalized
+const fb = () => clamp(state.feedback / 0.95);
+const wetMix = () => clamp(state.wet / 0.95);
+
+//dry pattern
+const dryShape = () =>
+  osc(() => 12 + state.x * 6, 0, 0).modulate(voronoi(2, 1, 0)).rotate(() => (state.y) * -1.5).thresh(() => 0.5 - (state.x) * 0.15);
+
+const dryPulse = () =>
+  dryShape().mult(solid(() => pulse(), () => pulse(), () => pulse()));
+
+
+//displace last frame by feedback
+const echo = () =>
+  src(o0).scale(() => 1.0 + fb() * 0.02).rotate(() => 0.015 * fb()).scrollX(() => (state.x - 0.5) * fb() * 0.001).scrollY(() => (state.y - 0.5) * fb() * 0.001);
+
+//long trails with high fb, none with low
+const trails = () =>
+  dryPulse().diff(echo()).thresh(() => 1.0 - fb() * 0.6);
+
+const composed = () =>
+  dryPulse().blend(trails(), () => wetMix()).thresh(0.5);
+
+composed()
+  .mult(solid(() => gate(), () => gate(), () => gate()))
+  .out(o0);
+  </script>
+</body>
+</html>
